@@ -3638,7 +3638,7 @@ const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   externalClaudeDir: '',
   autoCompactWindow: 0,
   disableMemoryLayerForAdminHost: false,
-  pluginAutoScan: true,
+  pluginAutoScan: false,
   taskBackfillGraceMs: 300000,
 };
 
@@ -3857,10 +3857,18 @@ export function getSystemSettings(): SystemSettings {
   return settings;
 }
 
-/** 获取生效的外部 Claude 目录（externalClaudeDir 空时 fallback 到 ~/.claude） */
+/** 获取生效的外部工具目录（Codex 模式下默认使用 dedicated CODEX_HOME） */
 export function getEffectiveExternalDir(): string {
   const settings = getSystemSettings();
-  return settings.externalClaudeDir || path.join(os.homedir(), '.claude');
+  if (settings.externalClaudeDir) return settings.externalClaudeDir;
+  const codexMode =
+    (process.env.HAPPYCODEX_AGENT_PROVIDER ||
+      process.env.HAPPYCLAW_AGENT_PROVIDER ||
+      'codex') === 'codex';
+  if (codexMode) {
+    return process.env.CODEX_HOME || path.join(DATA_DIR, 'codex-home', 'owner');
+  }
+  return path.join(os.homedir(), '.claude');
 }
 
 export function saveSystemSettings(

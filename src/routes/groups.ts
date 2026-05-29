@@ -79,6 +79,7 @@ import net from 'node:net';
 import { z } from 'zod';
 import { broadcastNewMessage, invalidateAllowedUserCache } from '../web.js';
 import { getStreamingSession } from '../feishu-streaming-card.js';
+import { HAPPYCODEX_AGENT_PROVIDER } from '../codex-config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -161,6 +162,9 @@ interface GroupPayloadItem {
   activation_mode?: 'auto' | 'always' | 'when_mentioned' | 'owner_mentioned' | 'disabled';
   conversation_source?: 'manual' | 'feishu_thread';
   conversation_nav_mode?: 'horizontal' | 'vertical_threads';
+  codex_model?: string;
+  codex_reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh';
+  codex_service_tier?: 'fast';
 }
 
 function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
@@ -271,6 +275,9 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
       activation_mode: group.activation_mode ?? 'auto',
       conversation_source: group.conversation_source ?? 'manual',
       conversation_nav_mode: group.conversation_nav_mode ?? 'horizontal',
+      codex_model: group.codex_model,
+      codex_reasoning_effort: group.codex_reasoning_effort,
+      codex_service_tier: group.codex_service_tier,
     };
   }
 
@@ -350,8 +357,14 @@ groupRoutes.post('/', authMiddleware, async (c) => {
     return c.json({ error: 'Group name is required' }, 400);
   }
 
-  // If user didn't specify execution mode, pick based on Docker availability
-  const executionMode = validation.data.execution_mode || (await isDockerAvailable() ? 'container' : 'host');
+  // HappyCodex v1 is host-runner first; Docker remains a compatibility path.
+  const executionMode =
+    validation.data.execution_mode ||
+    (HAPPYCODEX_AGENT_PROVIDER === 'codex'
+      ? 'host'
+      : await isDockerAvailable()
+        ? 'container'
+        : 'host');
   const customCwd = validation.data.custom_cwd; // Schema already trims and converts empty to undefined
   const initSourcePath = validation.data.init_source_path;
   const initGitUrl = validation.data.init_git_url;
@@ -673,15 +686,33 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     is_pinned,
     activation_mode,
     execution_mode,
+    codex_model,
+    codex_reasoning_effort,
+    codex_service_tier,
   } = validation.data;
   const name = rawName ? normalizeGroupName(rawName) : undefined;
+  const hasCodexModel = Object.prototype.hasOwnProperty.call(
+    validation.data,
+    'codex_model',
+  );
+  const hasCodexReasoning = Object.prototype.hasOwnProperty.call(
+    validation.data,
+    'codex_reasoning_effort',
+  );
+  const hasCodexServiceTier = Object.prototype.hasOwnProperty.call(
+    validation.data,
+    'codex_service_tier',
+  );
+  const hasCodexConfig =
+    hasCodexModel || hasCodexReasoning || hasCodexServiceTier;
 
   // 至少需要提供一个字段
   if (
     !name &&
     is_pinned === undefined &&
     activation_mode === undefined &&
-    execution_mode === undefined
+    execution_mode === undefined &&
+    !hasCodexConfig
   ) {
     return c.json({ error: 'No fields to update' }, 400);
   }
@@ -707,7 +738,8 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     is_pinned !== undefined &&
     !name &&
     activation_mode === undefined &&
-    execution_mode === undefined;
+    execution_mode === undefined &&
+    !hasCodexConfig;
   if (isPinOnly) {
     if (
       !canAccessGroup(
@@ -749,8 +781,13 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
     unpinGroup(authUser.id, jid);
   }
 
-  // Update registered group if name, activation_mode, or execution_mode changed
-  if (name || activation_mode !== undefined || execution_mode !== undefined) {
+  // Update registered group if durable group settings changed
+  if (
+    name ||
+    activation_mode !== undefined ||
+    execution_mode !== undefined ||
+    hasCodexConfig
+  ) {
     const updated: RegisteredGroup = {
       name: name || existing.name,
       folder: existing.folder,
@@ -773,6 +810,15 @@ groupRoutes.patch('/:jid', authMiddleware, async (c) => {
         activation_mode !== undefined
           ? activation_mode
           : existing.activation_mode,
+      codex_model: hasCodexModel
+        ? (codex_model ?? undefined)
+        : existing.codex_model,
+      codex_reasoning_effort: hasCodexReasoning
+        ? (codex_reasoning_effort ?? undefined)
+        : existing.codex_reasoning_effort,
+      codex_service_tier: hasCodexServiceTier
+        ? (codex_service_tier === 'fast' ? 'fast' : undefined)
+        : existing.codex_service_tier,
     };
 
     setRegisteredGroup(jid, updated);

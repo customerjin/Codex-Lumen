@@ -32,7 +32,6 @@ import {
 } from '../db.js';
 import {
   getRegistrationConfig,
-  getClaudeProviderConfig,
   getEnabledProviders,
   getFeishuProviderConfigWithSource,
   getAppearanceConfig,
@@ -96,6 +95,10 @@ export function toUserPublic(u: User): UserPublic {
 }
 
 function buildSetupStatus() {
+  const codexMode =
+    (process.env.HAPPYCODEX_AGENT_PROVIDER ||
+      process.env.HAPPYCLAW_AGENT_PROVIDER ||
+      'codex') === 'codex';
   // Check ALL enabled providers, not just the first one.
   // V3→V4 migration can produce empty providers that sort before real ones,
   // causing getClaudeProviderConfig() (first-match) to return an unconfigured provider.
@@ -115,8 +118,9 @@ function buildSetupStatus() {
   const feishuConfigured = feishuSource !== 'none';
 
   return {
-    needsSetup: !claudeConfigured,
+    needsSetup: codexMode ? false : !claudeConfigured,
     claudeConfigured,
+    codexConfigured: codexMode,
     feishuConfigured,
   };
 }

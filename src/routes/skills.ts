@@ -9,8 +9,8 @@ import { promisify } from 'util';
 import type { Variables } from '../web-context.js';
 import type { AuthUser } from '../types.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { DATA_DIR } from '../config.js';
 import { getEffectiveExternalDir } from '../runtime-config.js';
+import { CODEX_HOME_DIR, ensureCodexHome } from '../codex-config.js';
 import {
   parseFrontmatter,
   validateSkillId,
@@ -68,7 +68,9 @@ interface SearchResult {
 // --- Utility Functions ---
 
 function getUserSkillsDir(userId: string): string {
-  return path.join(DATA_DIR, 'skills', userId);
+  void userId;
+  ensureCodexHome();
+  return path.join(CODEX_HOME_DIR, 'skills');
 }
 
 function getProjectSkillsDir(): string {
@@ -76,7 +78,9 @@ function getProjectSkillsDir(): string {
 }
 
 function getSkillsManifestPath(userId: string): string {
-  return path.join(DATA_DIR, 'skills', userId, '.skills-manifest.json');
+  void userId;
+  ensureCodexHome();
+  return path.join(CODEX_HOME_DIR, 'skills', '.happycodex-skills-manifest.json');
 }
 
 function readSkillsManifest(userId: string): SkillsManifest {
@@ -129,13 +133,17 @@ function removeFromSkillsManifest(userId: string, skillId: string): void {
 // validateSkillId, validateSkillPath, parseFrontmatter, listFiles, scanSkillDirectory
 // are imported from '../skill-utils.js'
 
-function scanDirectory(rootDir: string, source: 'user' | 'project'): Skill[] {
+function scanDirectory(rootDir: string, source: 'user' | 'project' | 'external'): Skill[] {
   return scanSkillDirectory(rootDir, source) as Skill[];
 }
 
 function discoverSkills(userId: string, userRole?: string): Skill[] {
   const userSkills = scanDirectory(getUserSkillsDir(userId), 'user');
   const projectSkills = scanDirectory(getProjectSkillsDir(), 'project');
+  const systemSkills = scanDirectory(
+    path.join(getUserSkillsDir(userId), '.system'),
+    'external',
+  );
 
   // 宿主机 ~/.claude/skills（仅 admin 可见）
   const externalSkills: Skill[] = [];
@@ -164,7 +172,12 @@ function discoverSkills(userId: string, userRole?: string): Skill[] {
   // 按优先级去重（user > project > external），同 ID 高优先级覆盖低优先级
   const seen = new Set<string>();
   const result: Skill[] = [];
-  for (const skill of [...userSkills, ...projectSkills, ...externalSkills]) {
+  for (const skill of [
+    ...userSkills,
+    ...projectSkills,
+    ...systemSkills,
+    ...externalSkills,
+  ]) {
     if (!seen.has(skill.id)) {
       seen.add(skill.id);
       result.push(skill);
@@ -179,6 +192,7 @@ function getSkillDetail(skillId: string, userId: string, userRole?: string): Ski
   const searchDirs: Array<{ rootDir: string; source: 'user' | 'project' | 'external' }> = [
     { rootDir: getUserSkillsDir(userId), source: 'user' },
     { rootDir: getProjectSkillsDir(), source: 'project' },
+    { rootDir: path.join(getUserSkillsDir(userId), '.system'), source: 'external' },
   ];
   if (userRole === 'admin') {
     const extSkillsDir = path.join(getEffectiveExternalDir(), 'skills');
@@ -739,11 +753,14 @@ async function installSkillForUser(
   }
 
   // Create an isolated temp directory to act as HOME so `--global` installs
-  // into tempHome/.claude/skills/ instead of the real ~/.claude/skills/.
+  // into tempHome/.codex/skills/ or tempHome/.claude/skills/ instead of the
+  // real host skill directory.
   // This avoids any race condition when multiple installs run concurrently.
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-install-'));
-  const tempSkillsDir = path.join(tempHome, '.claude', 'skills');
-  fs.mkdirSync(tempSkillsDir, { recursive: true });
+  const tempCodexSkillsDir = path.join(tempHome, '.codex', 'skills');
+  const tempClaudeSkillsDir = path.join(tempHome, '.claude', 'skills');
+  fs.mkdirSync(tempCodexSkillsDir, { recursive: true });
+  fs.mkdirSync(tempClaudeSkillsDir, { recursive: true });
 
   try {
     await execFileAsync(
@@ -755,14 +772,17 @@ async function installSkillForUser(
       },
     );
 
-    // Discover all skill directories installed into the temp location
+    // Discover all skill directories installed into the temp location.
     const installedEntries: string[] = [];
-    if (fs.existsSync(tempSkillsDir)) {
-      for (const entry of fs.readdirSync(tempSkillsDir, {
-        withFileTypes: true,
-      })) {
-        if (entry.isDirectory() || entry.isSymbolicLink()) {
-          installedEntries.push(entry.name);
+    const installRoots = [tempCodexSkillsDir, tempClaudeSkillsDir];
+    for (const root of installRoots) {
+      if (fs.existsSync(root)) {
+        for (const entry of fs.readdirSync(root, {
+          withFileTypes: true,
+        })) {
+          if (entry.isDirectory() || entry.isSymbolicLink()) {
+            installedEntries.push(entry.name);
+          }
         }
       }
     }
@@ -779,7 +799,9 @@ async function installSkillForUser(
     fs.mkdirSync(userDir, { recursive: true });
 
     for (const name of installedEntries) {
-      const src = path.join(tempSkillsDir, name);
+      const srcRoot = installRoots.find((root) => fs.existsSync(path.join(root, name)));
+      if (!srcRoot) continue;
+      const src = path.join(srcRoot, name);
       const dest = path.join(userDir, name);
       if (fs.existsSync(dest)) {
         fs.rmSync(dest, { recursive: true, force: true });

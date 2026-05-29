@@ -1,7 +1,7 @@
 {
-  "name": "happyclaw",
+  "name": "happycodex",
   "version": "1.0.0",
-  "description": "Personal Claude assistant. Lightweight, secure, customizable.",
+  "description": "Personal Codex host assistant. Lightweight, secure, customizable.",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -17,12 +17,16 @@
     "dev:all": "npx concurrently --timestamp-format \"yyyy-MM-dd HH:mm:ss.SSS\" -n backend,frontend -c blue,green \"npm run dev\" \"npm run dev:web\"",
     "dev:web": "cd web && npm run dev",
     "build:web": "cd web && npm run build",
-    "build:all": "npx concurrently --group -n backend,web,agent-runner \"npm run build\" \"npm run build:web\" \"npm --prefix container/agent-runner run build\""
+    "build:all": "npx concurrently --group -n backend,web \"npm run build\" \"npm run build:web\"",
+    "doctor:happycodex": "scripts/doctor-happycodex.sh",
+    "install:macos": "scripts/install-macos.sh",
+    "package:macos": "scripts/package-macos.sh"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.85",
     "@hono/node-server": "^1.19.9",
     "@larksuiteoapi/node-sdk": "^1.58.0",
+    "@modelcontextprotocol/sdk": "^1.24.1",
     "@whiskeysockets/baileys": "^6.17.16",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^11.8.1",
@@ -66,8 +70,8 @@
   },
   "author": "riba2534",
   "keywords": [
-    "claude",
-    "claude-code",
+    "codex",
+    "happycodex",
     "ai-agent",
     "self-hosted",
     "feishu",

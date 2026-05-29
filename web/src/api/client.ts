@@ -40,16 +40,19 @@ export async function apiFetch<T>(path: string, options?: RequestInit & { timeou
     clearTimeout(timeout);
   }
 
-  if (res.status === 401) {
-    // Avoid redirect loop if already on the login page
-    const currentPath = stripBasePath(window.location.pathname);
-    if (!currentPath.startsWith('/login')) {
-      replaceInApp('/login');
-    }
-    throw new Error('Unauthorized');
-  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      // Avoid redirect loops and preserve useful auth errors on public auth pages.
+      const currentPath = stripBasePath(window.location.pathname);
+      const isPublicAuthPage =
+        currentPath.startsWith('/login') ||
+        currentPath.startsWith('/register') ||
+        currentPath.startsWith('/setup');
+      if (!isPublicAuthPage) {
+        replaceInApp('/login');
+      }
+    }
     if (res.status === 403 && body.code === 'PASSWORD_CHANGE_REQUIRED') {
       const currentPath = stripBasePath(window.location.pathname);
       if (!currentPath.startsWith('/settings')) {

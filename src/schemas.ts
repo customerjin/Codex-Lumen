@@ -196,6 +196,18 @@ export const GroupPatchSchema = z.object({
     .enum(['auto', 'always', 'when_mentioned', 'owner_mentioned', 'disabled'])
     .optional(),
   execution_mode: z.enum(['container', 'host']).optional(),
+  codex_model: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._-]+$/)
+    .max(80)
+    .nullable()
+    .optional(),
+  codex_reasoning_effort: z
+    .enum(['low', 'medium', 'high', 'xhigh'])
+    .nullable()
+    .optional(),
+  codex_service_tier: z.enum(['default', 'fast']).nullable().optional(),
 });
 
 export const LoginSchema = z.object({

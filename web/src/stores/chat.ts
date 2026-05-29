@@ -258,6 +258,14 @@ interface ChatState {
   deleteMessage: (jid: string, messageId: string) => Promise<boolean>;
   createFlow: (name: string, options?: { execution_mode?: 'container' | 'host'; custom_cwd?: string; init_source_path?: string; init_git_url?: string }) => Promise<{ jid: string; folder: string } | null>;
   renameFlow: (jid: string, name: string) => Promise<void>;
+  updateCodexModelConfig: (
+    jid: string,
+    config: {
+      codex_model?: string | null;
+      codex_reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh' | null;
+      codex_service_tier?: 'default' | 'fast' | null;
+    },
+  ) => Promise<boolean>;
   togglePin: (jid: string) => Promise<void>;
   deleteFlow: (jid: string) => Promise<void>;
   handleStreamEvent: (chatJid: string, event: StreamEvent, agentId?: string) => void;
@@ -1604,6 +1612,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
+    }
+  },
+
+  updateCodexModelConfig: async (jid, config) => {
+    try {
+      await api.patch<{ success: boolean }>(
+        `/api/groups/${encodeURIComponent(jid)}`,
+        config,
+      );
+      set((s) => {
+        const group = s.groups[jid];
+        if (!group) return s;
+        const nextGroup = { ...group };
+        if ('codex_model' in config) {
+          nextGroup.codex_model = config.codex_model ?? undefined;
+        }
+        if ('codex_reasoning_effort' in config) {
+          nextGroup.codex_reasoning_effort =
+            config.codex_reasoning_effort ?? undefined;
+        }
+        if ('codex_service_tier' in config) {
+          nextGroup.codex_service_tier =
+            config.codex_service_tier === 'fast' ? 'fast' : undefined;
+        }
+        return {
+          groups: {
+            ...s.groups,
+            [jid]: nextGroup,
+          },
+          error: null,
+        };
+      });
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      set({ error: message });
+      showToast('模型设置失败', message);
+      return false;
     }
   },
 

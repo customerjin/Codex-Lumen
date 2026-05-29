@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
+import { CODEX_HOME_DIR } from '../codex-config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +52,7 @@ const MIME_MAP: Record<string, string> = {
   tsx: 'text/typescript',
   css: 'text/css',
   html: 'text/html',
+  htm: 'text/html',
   xml: 'application/xml',
   py: 'text/x-python',
   go: 'text/x-go',
@@ -100,6 +102,7 @@ const TEXT_EXTENSIONS = new Set([
   'tsx',
   'css',
   'html',
+  'htm',
   'xml',
   'py',
   'go',
@@ -119,8 +122,8 @@ const TEXT_EXTENSIONS = new Set([
   'svg',
 ]);
 
-// 不安全的扩展名（HTML/SVG 有 XSS 风险，压缩包不可预览）
-const UNSAFE_PREVIEW_EXTENSIONS = new Set(['html', 'svg', 'zip', 'tar', 'gz', '7z']);
+// 不安全的扩展名（HTML 走 sandbox iframe 专用入口；压缩包不可预览）
+const UNSAFE_PREVIEW_EXTENSIONS = new Set(['html', 'htm', 'zip', 'tar', 'gz', '7z']);
 
 // 允许 inline 预览的安全 MIME 类型（从 MIME_MAP 中排除不安全扩展名自动推导）
 const SAFE_PREVIEW_MIME_TYPES = new Set(
@@ -164,6 +167,48 @@ function buildAttachmentContentDisposition(fileName: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
+function decodeBase64Url(value: string): string {
+  return Buffer.from(value, 'base64url').toString('utf-8');
+}
+
+function encodeBase64Url(value: string): string {
+  return Buffer.from(value, 'utf-8').toString('base64url');
+}
+
+function decodePathParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function escapeHtmlAttribute(value: string): string {
+  return value.replace(/[&"<>]/g, (char) => {
+    switch (char) {
+      case '&':
+        return '&amp;';
+      case '"':
+        return '&quot;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      default:
+        return char;
+    }
+  });
+}
+
+function injectHtmlBase(html: string, baseHref: string): string {
+  const baseTag = `<base href="${escapeHtmlAttribute(baseHref)}">`;
+  if (/<base\b/i.test(html)) return html;
+  const headMatch = /<head\b[^>]*>/i.exec(html);
+  if (!headMatch) return `${baseTag}\n${html}`;
+  const insertAt = headMatch.index + headMatch[0].length;
+  return `${html.slice(0, insertAt)}\n  ${baseTag}${html.slice(insertAt)}`;
+}
+
 function parseSingleRange(
   rangeHeader: string,
   fileSize: number,
@@ -191,6 +236,134 @@ function parseSingleRange(
   if (!Number.isInteger(parsedEnd) || parsedEnd < start) return null;
 
   return { start, end: Math.min(parsedEnd, fileSize - 1) };
+}
+
+function isRealPathInside(root: string, candidate: string): boolean {
+  const realRoot = fs.realpathSync(root);
+  const realCandidate = fs.realpathSync(candidate);
+  return (
+    realCandidate === realRoot ||
+    realCandidate.startsWith(realRoot + path.sep)
+  );
+}
+
+function resolveAllowedLocalPreviewPath(
+  group: RegisteredGroup,
+  rawPath: string,
+): string {
+  const workspaceRoot = getFileRoot(group.folder, getFileRootOverride(group));
+  let requested = rawPath;
+  if (requested === '/workspace/group') {
+    requested = workspaceRoot;
+  } else if (requested.startsWith('/workspace/group/')) {
+    requested = path.join(workspaceRoot, requested.slice('/workspace/group/'.length));
+  }
+
+  if (!path.isAbsolute(requested)) {
+    throw new Error('Local preview path must be absolute');
+  }
+  if (!fs.existsSync(requested)) {
+    throw new Error('File not found');
+  }
+  const stat = fs.statSync(requested);
+  if (stat.isDirectory()) {
+    throw new Error('Cannot preview directory');
+  }
+
+  const generatedRoot = path.join(CODEX_HOME_DIR, 'generated_images');
+  const allowedRoots = [workspaceRoot, generatedRoot].filter((root) =>
+    fs.existsSync(root),
+  );
+  for (const root of allowedRoots) {
+    if (isRealPathInside(root, requested)) return requested;
+  }
+  throw new Error('Local preview path is outside allowed roots');
+}
+
+function buildPreviewResponse(
+  absolutePath: string,
+  rangeHeader?: string,
+): Response {
+  const stats = fs.statSync(absolutePath);
+  const ext = path.extname(absolutePath).slice(1).toLowerCase();
+  const mimeType = MIME_MAP[ext] || 'application/octet-stream';
+  const fileName = path.basename(absolutePath);
+  const fileSize = stats.size;
+  const isStreamable =
+    mimeType.startsWith('video/') || mimeType.startsWith('audio/');
+
+  const securityHeaders: Record<string, string> = {
+    'Content-Security-Policy': [
+      "default-src 'none'",
+      "script-src 'none'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "style-src 'unsafe-inline'",
+      "img-src data: blob:",
+    ].join('; '),
+    'X-Content-Type-Options': 'nosniff',
+  };
+
+  let contentType: string;
+  let disposition: string;
+  if (SAFE_PREVIEW_MIME_TYPES.has(mimeType)) {
+    contentType = mimeType;
+    disposition = 'inline';
+  } else {
+    contentType = 'application/octet-stream';
+    disposition = `attachment; filename="${encodeURIComponent(fileName)}"`;
+  }
+
+  const commonHeaders = {
+    ...securityHeaders,
+    'Content-Type': contentType,
+    'Content-Disposition': disposition,
+  };
+
+  if (isStreamable && rangeHeader) {
+    const normalizedRange = rangeHeader.trim();
+    const isBytesRange = normalizedRange.toLowerCase().startsWith('bytes=');
+    const isMultiRange = isBytesRange && normalizedRange.includes(',');
+
+    if (isBytesRange && !isMultiRange) {
+      const parsedRange = parseSingleRange(normalizedRange, fileSize);
+      if (!parsedRange) {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            ...commonHeaders,
+            'Content-Range': `bytes */${fileSize}`,
+          },
+        });
+      }
+
+      const { start, end } = parsedRange;
+      const stream = Readable.toWeb(
+        fs.createReadStream(absolutePath, { start, end }),
+      ) as ReadableStream<Uint8Array>;
+      return new Response(stream, {
+        status: 206,
+        headers: {
+          ...commonHeaders,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(end - start + 1),
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        },
+      });
+    }
+  }
+
+  const stream = Readable.toWeb(
+    fs.createReadStream(absolutePath),
+  ) as ReadableStream<Uint8Array>;
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      ...commonHeaders,
+      ...(isStreamable ? { 'Accept-Ranges': 'bytes' } : {}),
+      'Content-Length': String(fileSize),
+    },
+  });
 }
 
 async function openDirectoryInFileManager(targetDir: string): Promise<void> {
@@ -475,9 +648,11 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
 
     const fileName = path.basename(absolutePath);
     const fileSize = stats.size;
+    const ext = path.extname(absolutePath).slice(1).toLowerCase();
+    const mimeType = MIME_MAP[ext] || 'application/octet-stream';
     const commonHeaders = {
       'Content-Disposition': buildAttachmentContentDisposition(fileName),
-      'Content-Type': 'application/octet-stream',
+      'Content-Type': mimeType,
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'Accept-Ranges': 'bytes',
@@ -530,6 +705,193 @@ fileRoutes.get('/:jid/files/download/:path', authMiddleware, (c) => {
   } catch (error) {
     logger.error({ err: error }, `Failed to download file for ${jid}`);
     return c.json({ error: 'Failed to download file' }, 500);
+  }
+});
+
+// GET /api/groups/:jid/files/local-preview/:path - 受限本地文件预览
+// 用于渲染 Codex 返回的宿主机绝对路径；仅允许当前 workspace 和
+// CODEX_HOME/generated_images 下的文件，避免暴露任意宿主机路径。
+fileRoutes.get('/:jid/files/local-preview/:path', authMiddleware, (c) => {
+  const jid = c.req.param('jid');
+  const encodedPath = c.req.param('path');
+
+  const group = getRegisteredGroup(jid);
+  if (!group) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+
+  const authUser = c.get('user') as AuthUser;
+  if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
+  }
+
+  try {
+    const localPath = Buffer.from(encodedPath, 'base64url').toString('utf-8');
+    const absolutePath = resolveAllowedLocalPreviewPath(group, localPath);
+    return buildPreviewResponse(absolutePath, c.req.header('range'));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const status = message === 'File not found' ? 404 : 400;
+    logger.warn({ err: error, jid }, 'Failed to preview local file');
+    return c.json({ error: message || 'Failed to preview local file' }, status);
+  }
+});
+
+// GET /api/groups/:jid/files/html-asset/:basePath/:assetPath - HTML 预览资源
+// basePath 是 HTML 文件所在目录的 base64url；assetPath 是该目录内的相对资源路径。
+fileRoutes.get('/:jid/files/html-asset/:basePath/:assetPath{.+}', authMiddleware, (c) => {
+  const jid = c.req.param('jid');
+  const encodedBasePath = c.req.param('basePath');
+  const rawAssetPath = c.req.param('assetPath');
+
+  const group = getRegisteredGroup(jid);
+  if (!group) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+
+  const authUser = c.get('user') as AuthUser;
+  if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
+  }
+
+  try {
+    const rootOverride = getFileRootOverride(group);
+    const baseDir = decodeBase64Url(encodedBasePath).replace(/\\/g, '/');
+    const assetPath = decodePathParam(rawAssetPath).replace(/\\/g, '/');
+    const normalizedAssetPath = path.posix
+      .normalize(assetPath)
+      .replace(/^\/+/, '');
+
+    if (
+      !normalizedAssetPath ||
+      normalizedAssetPath === '..' ||
+      normalizedAssetPath.startsWith('../')
+    ) {
+      return c.json({ error: 'Invalid asset path' }, 400);
+    }
+
+    const baseAbsolutePath = validateAndResolvePath(
+      group.folder,
+      baseDir || '.',
+      rootOverride,
+    );
+    const relativeAssetPath = baseDir
+      ? path.posix.join(baseDir, normalizedAssetPath)
+      : normalizedAssetPath;
+    const absolutePath = validateAndResolvePath(
+      group.folder,
+      relativeAssetPath,
+      rootOverride,
+    );
+
+    if (!fs.existsSync(absolutePath)) {
+      return c.json({ error: 'File not found' }, 404);
+    }
+    if (!isRealPathInside(baseAbsolutePath, absolutePath)) {
+      return c.json({ error: 'Asset path escapes HTML directory' }, 403);
+    }
+    const stats = fs.statSync(absolutePath);
+    if (stats.isDirectory()) {
+      return c.json({ error: 'Cannot preview directory' }, 400);
+    }
+
+    return buildPreviewResponse(absolutePath, c.req.header('range'));
+  } catch (error) {
+    logger.warn({ err: error, jid }, 'Failed to preview HTML asset');
+    return c.json({ error: 'Failed to preview HTML asset' }, 500);
+  }
+});
+
+// GET /api/groups/:jid/files/html-preview/:path - sandbox HTML 页面预览
+fileRoutes.get('/:jid/files/html-preview/:path', authMiddleware, (c) => {
+  const jid = c.req.param('jid');
+  const encodedPath = c.req.param('path');
+
+  const group = getRegisteredGroup(jid);
+  if (!group) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+
+  const authUser = c.get('user') as AuthUser;
+  if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
+  }
+
+  try {
+    const rootOverride = getFileRootOverride(group);
+    const relativePath = decodeBase64Url(encodedPath);
+    const absolutePath = validateAndResolvePath(
+      group.folder,
+      relativePath,
+      rootOverride,
+    );
+
+    if (!fs.existsSync(absolutePath)) {
+      return c.json({ error: 'File not found' }, 404);
+    }
+    const stats = fs.statSync(absolutePath);
+    if (stats.isDirectory()) {
+      return c.json({ error: 'Cannot preview directory' }, 400);
+    }
+    if (stats.size > 10 * 1024 * 1024) {
+      return c.json({ error: 'HTML file too large to preview (max 10MB)' }, 400);
+    }
+
+    const ext = path.extname(absolutePath).slice(1).toLowerCase();
+    if (ext !== 'html' && ext !== 'htm') {
+      return c.json({ error: 'File type is not HTML' }, 400);
+    }
+
+    const normalizedRelativePath = relativePath.replace(/\\/g, '/');
+    const parentDir = path.posix.dirname(normalizedRelativePath);
+    const baseDir = parentDir === '.' ? '' : parentDir;
+    const requestOrigin = new URL(c.req.url).origin;
+    const baseHref = `/api/groups/${encodeURIComponent(jid)}/files/html-asset/${encodeBase64Url(baseDir)}/`;
+    const html = fs.readFileSync(absolutePath, 'utf-8');
+    const previewHtml = injectHtmlBase(html, baseHref);
+
+    return new Response(previewHtml, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Disposition': 'inline',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': [
+          "default-src 'none'",
+          "script-src 'none'",
+          "object-src 'none'",
+          "connect-src 'none'",
+          "base-uri 'self'",
+          "form-action 'none'",
+          "frame-ancestors 'self'",
+          `img-src 'self' ${requestOrigin} data: blob:`,
+          `style-src 'self' ${requestOrigin} 'unsafe-inline' data:`,
+          `font-src 'self' ${requestOrigin} data:`,
+          `media-src 'self' ${requestOrigin} data: blob:`,
+        ].join('; '),
+      },
+    });
+  } catch (error) {
+    logger.error({ err: error, jid }, 'Failed to preview HTML file');
+    return c.json({ error: 'Failed to preview HTML file' }, 500);
   }
 });
 

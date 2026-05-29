@@ -39,6 +39,15 @@ interface MemorySearchHit {
   snippet: string;
 }
 
+interface DurableMemoryItem {
+  id: string;
+  scope: string;
+  content: string;
+  tags: string[];
+  source: string;
+  updated_at: string;
+}
+
 const MEMORY_TYPES: MemoryType[] = ['global', 'session', 'date', 'conversation'];
 const FOLDER_SUB_GROUPED: Set<MemoryType> = new Set(['session', 'date', 'conversation']);
 
@@ -138,6 +147,9 @@ export function MemoryPage() {
   const [fileMeta, setFileMeta] = useState<MemoryFile | null>(null);
   const [keyword, setKeyword] = useState('');
   const [searchHits, setSearchHits] = useState<Record<string, MemorySearchHit>>({});
+  const [durableItems, setDurableItems] = useState<DurableMemoryItem[]>([]);
+  const [newDurableMemory, setNewDurableMemory] = useState('');
+  const [savingDurableMemory, setSavingDurableMemory] = useState(false);
 
   // 宿主机 ~/.claude 资源（admin only）
   const isAdmin = useAuthStore((s) => s.user?.role === 'admin');
@@ -269,6 +281,40 @@ export function MemoryPage() {
   useEffect(() => {
     loadSources();
   }, [loadSources]);
+
+  const loadDurableMemory = useCallback(async () => {
+    try {
+      const data = await api.get<{ items: DurableMemoryItem[] }>('/api/memory/items?limit=8');
+      setDurableItems(data.items);
+    } catch {
+      setDurableItems([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDurableMemory();
+  }, [loadDurableMemory]);
+
+  const handleAddDurableMemory = async () => {
+    const contentToSave = newDurableMemory.trim();
+    if (!contentToSave) return;
+    setSavingDurableMemory(true);
+    try {
+      await api.post('/api/memory/items', {
+        scope: 'global',
+        content: contentToSave,
+        tags: ['web'],
+      });
+      setNewDurableMemory('');
+      await loadDurableMemory();
+      await loadSources();
+      toast.success('已写入 HappyCodex 记忆');
+    } catch (err) {
+      toast.error(getErrorMessage(err, '写入 HappyCodex 记忆失败'));
+    } finally {
+      setSavingDurableMemory(false);
+    }
+  };
 
   // 宿主机外部资源单独加载（不随 selectedPath 变化重复请求）
   useEffect(() => {
@@ -418,7 +464,43 @@ export function MemoryPage() {
             </div>
 
             <div className="text-xs text-muted-foreground">
-              已加载记忆源: {sources.length}
+              已加载记忆源: {sources.length} · HappyCodex 记忆: {durableItems.length}
+            </div>
+
+            <div className="mt-4 rounded-lg border border-border p-3">
+              <div className="text-sm font-medium text-foreground mb-2">HappyCodex 长期记忆</div>
+              <Textarea
+                value={newDurableMemory}
+                onChange={(e) => setNewDurableMemory(e.target.value)}
+                className="min-h-20 text-sm"
+                placeholder="写入一条会被 Web、IM 和 Codex 共享的长期记忆"
+                disabled={savingDurableMemory}
+              />
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={handleAddDurableMemory}
+                  disabled={savingDurableMemory || !newDurableMemory.trim()}
+                >
+                  {savingDurableMemory && <Loader2 className="size-4 animate-spin" />}
+                  <Save className="w-4 h-4" />
+                  写入记忆
+                </Button>
+                <Button size="sm" variant="outline" onClick={loadDurableMemory}>
+                  <RefreshCw className="w-4 h-4" />
+                  刷新
+                </Button>
+              </div>
+              {durableItems.length > 0 && (
+                <div className="mt-3 space-y-1">
+                  {durableItems.slice(0, 4).map((item) => (
+                    <div key={item.id} className="rounded-md bg-muted px-2 py-1.5 text-xs">
+                      <div className="text-foreground line-clamp-2">{item.content}</div>
+                      <div className="text-muted-foreground mt-0.5">{item.scope} · {item.source}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

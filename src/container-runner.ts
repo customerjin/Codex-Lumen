@@ -58,6 +58,8 @@ import {
   buildClaudeContextPlan,
   syncHostClaudeContext,
 } from './claude-context-resolver.js';
+import { HAPPYCODEX_AGENT_PROVIDER } from './codex-config.js';
+import { runCodexHostAgent } from './codex-runner.js';
 import { MessageSourceKind, RegisteredGroup, StreamEvent } from './types.js';
 import type { ClaudeContextAudit } from './stream-event.types.js';
 import {
@@ -901,6 +903,10 @@ export async function runContainerAgent(
   onOutput?: (output: ContainerOutput) => Promise<void>,
   ownerHomeFolder?: string,
 ): Promise<ContainerOutput> {
+  if (HAPPYCODEX_AGENT_PROVIDER === 'codex') {
+    return runCodexHostAgent(group, input, onProcess, onOutput);
+  }
+
   const startTime = Date.now();
 
   const groupDir = path.join(GROUPS_DIR, group.folder);
@@ -1284,6 +1290,10 @@ export async function runHostAgent(
   onOutput?: (output: ContainerOutput) => Promise<void>,
   ownerHomeFolder?: string,
 ): Promise<ContainerOutput> {
+  if (HAPPYCODEX_AGENT_PROVIDER === 'codex') {
+    return runCodexHostAgent(group, input, onProcess, onOutput);
+  }
+
   const startTime = Date.now();
   const setupInstallHint = 'npm --prefix container/agent-runner install';
   const setupBuildHint = 'npm --prefix container/agent-runner run build';

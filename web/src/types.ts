@@ -19,6 +19,9 @@ export interface GroupInfo {
   activation_mode?: 'auto' | 'always' | 'when_mentioned' | 'owner_mentioned' | 'disabled';
   conversation_source?: 'manual' | 'feishu_thread';
   conversation_nav_mode?: 'horizontal' | 'vertical_threads';
+  codex_model?: string;
+  codex_reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh';
+  codex_service_tier?: 'fast';
 }
 
 export interface AgentInfo {

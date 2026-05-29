@@ -322,6 +322,47 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_icb_workspace ON im_context_bindings(workspace_jid);
     CREATE INDEX IF NOT EXISTS idx_icb_agent ON im_context_bindings(agent_id);
+
+    CREATE TABLE IF NOT EXISTS codex_sessions (
+      group_folder TEXT NOT NULL,
+      agent_id TEXT NOT NULL DEFAULT '',
+      codex_session_id TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (group_folder, agent_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS skill_index (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      source TEXT NOT NULL,
+      path TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS memory_items (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags TEXT NOT NULL DEFAULT '[]',
+      source TEXT NOT NULL DEFAULT 'manual',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory_items(scope);
+    CREATE INDEX IF NOT EXISTS idx_memory_updated ON memory_items(updated_at);
+
+    CREATE TABLE IF NOT EXISTS sync_conflicts (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      path TEXT NOT NULL,
+      local_hash TEXT,
+      remote_hash TEXT,
+      draft_path TEXT,
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
   `);
 
   // Auth tables
@@ -702,6 +743,9 @@ export function initDatabase(): void {
   ensureColumn('registered_groups', 'feishu_chat_mode', 'TEXT');
   ensureColumn('registered_groups', 'feishu_group_message_type', 'TEXT');
   ensureColumn('registered_groups', 'sender_allowlist', 'TEXT');
+  ensureColumn('registered_groups', 'codex_model', 'TEXT');
+  ensureColumn('registered_groups', 'codex_reasoning_effort', 'TEXT');
+  ensureColumn('registered_groups', 'codex_service_tier', 'TEXT');
   ensureColumn('messages', 'token_usage', 'TEXT');
   ensureColumn('messages', 'turn_id', 'TEXT');
   ensureColumn('messages', 'session_id', 'TEXT');
@@ -2402,6 +2446,154 @@ export function deleteAllSessionsForFolder(groupFolder: string): void {
   db.prepare('DELETE FROM sessions WHERE group_folder = ?').run(groupFolder);
 }
 
+// --- HappyCodex session and memory accessors ---
+
+export interface HappyCodexMemoryItem {
+  id: string;
+  scope: string;
+  content: string;
+  tags: string[];
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function parseJsonArray(value: string | null | undefined): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function toMemoryItem(row: {
+  id: string;
+  scope: string;
+  content: string;
+  tags: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
+}): HappyCodexMemoryItem {
+  return {
+    ...row,
+    tags: parseJsonArray(row.tags),
+  };
+}
+
+export function getCodexSession(
+  groupFolder: string,
+  agentId?: string | null,
+): string | undefined {
+  const effectiveAgentId = agentId || '';
+  const row = db
+    .prepare(
+      'SELECT codex_session_id FROM codex_sessions WHERE group_folder = ? AND agent_id = ?',
+    )
+    .get(groupFolder, effectiveAgentId) as
+    | { codex_session_id: string }
+    | undefined;
+  return row?.codex_session_id;
+}
+
+export function setCodexSession(
+  groupFolder: string,
+  codexSessionId: string,
+  agentId?: string | null,
+): void {
+  const effectiveAgentId = agentId || '';
+  db.prepare(
+    `INSERT INTO codex_sessions (group_folder, agent_id, codex_session_id, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(group_folder, agent_id)
+     DO UPDATE SET codex_session_id = excluded.codex_session_id, updated_at = excluded.updated_at`,
+  ).run(groupFolder, effectiveAgentId, codexSessionId, new Date().toISOString());
+}
+
+export function upsertMemoryItem(input: {
+  id?: string;
+  scope: string;
+  content: string;
+  tags?: string[];
+  source?: string;
+}): HappyCodexMemoryItem {
+  const now = new Date().toISOString();
+  const id =
+    input.id ||
+    crypto
+      .createHash('sha256')
+      .update(`${input.scope}\0${input.content}\0${now}`)
+      .digest('hex')
+      .slice(0, 24);
+  const tags = JSON.stringify(input.tags || []);
+  db.prepare(
+    `INSERT INTO memory_items (id, scope, content, tags, source, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       scope = excluded.scope,
+       content = excluded.content,
+       tags = excluded.tags,
+       source = excluded.source,
+       updated_at = excluded.updated_at`,
+  ).run(id, input.scope, input.content, tags, input.source || 'manual', now, now);
+  return getMemoryItem(id)!;
+}
+
+export function getMemoryItem(id: string): HappyCodexMemoryItem | undefined {
+  const row = db
+    .prepare('SELECT * FROM memory_items WHERE id = ?')
+    .get(id) as Parameters<typeof toMemoryItem>[0] | undefined;
+  return row ? toMemoryItem(row) : undefined;
+}
+
+export function listMemoryItems(options: {
+  scope?: string;
+  limit?: number;
+} = {}): HappyCodexMemoryItem[] {
+  const limit = Math.max(1, Math.min(options.limit || 100, 500));
+  const rows = options.scope
+    ? db
+        .prepare(
+          'SELECT * FROM memory_items WHERE scope = ? OR scope = ? ORDER BY updated_at DESC LIMIT ?',
+        )
+        .all(options.scope, 'global', limit)
+    : db
+        .prepare('SELECT * FROM memory_items ORDER BY updated_at DESC LIMIT ?')
+        .all(limit);
+  return (rows as Parameters<typeof toMemoryItem>[0][]).map(toMemoryItem);
+}
+
+export function searchMemoryItems(options: {
+  query: string;
+  scope?: string;
+  limit?: number;
+}): HappyCodexMemoryItem[] {
+  const query = options.query.trim().toLowerCase();
+  if (!query) return listMemoryItems({ scope: options.scope, limit: options.limit });
+  const limit = Math.max(1, Math.min(options.limit || 20, 100));
+  const scopeFilter = options.scope ? [options.scope, 'global'] : null;
+  const rows = scopeFilter
+    ? db
+        .prepare(
+          `SELECT * FROM memory_items
+           WHERE (scope = ? OR scope = ?) AND lower(content || ' ' || tags) LIKE ?
+           ORDER BY updated_at DESC LIMIT ?`,
+        )
+        .all(scopeFilter[0], scopeFilter[1], `%${query}%`, limit)
+    : db
+        .prepare(
+          `SELECT * FROM memory_items
+           WHERE lower(content || ' ' || tags) LIKE ?
+           ORDER BY updated_at DESC LIMIT ?`,
+        )
+        .all(`%${query}%`, limit);
+  return (rows as Parameters<typeof toMemoryItem>[0][]).map(toMemoryItem);
+}
+
 /**
  * Delete all session rows bound to the given provider_id.
  *
@@ -2494,6 +2686,9 @@ type RegisteredGroupRow = {
   feishu_chat_mode: string | null;
   feishu_group_message_type: string | null;
   sender_allowlist: string | null;
+  codex_model: string | null;
+  codex_reasoning_effort: string | null;
+  codex_service_tier: string | null;
 };
 
 /** Convert a raw DB row into a RegisteredGroup domain object. */
@@ -2533,6 +2728,16 @@ function parseGroupRow(
     sender_allowlist: row.sender_allowlist != null
       ? (JSON.parse(row.sender_allowlist) as string[])
       : undefined,
+    codex_model: row.codex_model ?? undefined,
+    codex_reasoning_effort:
+      row.codex_reasoning_effort === 'low' ||
+      row.codex_reasoning_effort === 'medium' ||
+      row.codex_reasoning_effort === 'high' ||
+      row.codex_reasoning_effort === 'xhigh'
+        ? row.codex_reasoning_effort
+        : undefined,
+    codex_service_tier:
+      row.codex_service_tier === 'fast' ? 'fast' : undefined,
   };
 }
 
@@ -2564,8 +2769,8 @@ export function getRegisteredGroup(
 
 export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
   db.prepare(
-    `INSERT OR REPLACE INTO registered_groups (jid, name, folder, added_at, container_config, execution_mode, custom_cwd, init_source_path, init_git_url, created_by, is_home, selected_skills, target_agent_id, target_main_jid, reply_policy, require_mention, activation_mode, owner_im_id, mcp_mode, selected_mcps, conversation_source, conversation_nav_mode, binding_mode, feishu_chat_mode, feishu_group_message_type, sender_allowlist)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO registered_groups (jid, name, folder, added_at, container_config, execution_mode, custom_cwd, init_source_path, init_git_url, created_by, is_home, selected_skills, target_agent_id, target_main_jid, reply_policy, require_mention, activation_mode, owner_im_id, mcp_mode, selected_mcps, conversation_source, conversation_nav_mode, binding_mode, feishu_chat_mode, feishu_group_message_type, sender_allowlist, codex_model, codex_reasoning_effort, codex_service_tier)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     jid,
     group.name,
@@ -2593,6 +2798,9 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
     group.feishu_chat_mode ?? null,
     group.feishu_group_message_type ?? null,
     group.sender_allowlist != null ? JSON.stringify(group.sender_allowlist) : null,
+    group.codex_model ?? null,
+    group.codex_reasoning_effort ?? null,
+    group.codex_service_tier ?? null,
   );
 }
 
@@ -2841,7 +3049,8 @@ export function getUserHomeGroup(
 /**
  * Ensure a user has a home group. If not, create one.
  * Admin gets folder='main' with executionMode='host'.
- * Member gets folder='home-{userId}' with executionMode='container'.
+ * Member gets folder='home-{userId}' with executionMode='host' in HappyCodex
+ * mode, otherwise container.
  * Returns the JID of the home group.
  */
 export function ensureUserHomeGroup(
@@ -2888,12 +3097,16 @@ export function ensureUserHomeGroup(
   }
 
   const name = username ? `${username} Home` : isAdmin ? 'Main' : 'Home';
+  const codexMode =
+    (process.env.HAPPYCODEX_AGENT_PROVIDER ||
+      process.env.HAPPYCLAW_AGENT_PROVIDER ||
+      'codex') === 'codex';
 
   const group: RegisteredGroup = {
     name,
     folder,
     added_at: now,
-    executionMode: isAdmin ? 'host' : 'container',
+    executionMode: isAdmin || codexMode ? 'host' : 'container',
     created_by: userId,
     is_home: true,
   };

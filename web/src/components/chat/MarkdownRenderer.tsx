@@ -8,10 +8,11 @@ import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import React, { useState, useMemo, memo } from 'react';
 import { createPortal } from 'react-dom';
-import { Copy, Check } from 'lucide-react';
+import { Copy, Check, Download, X } from 'lucide-react';
 import { MermaidDiagram } from './MermaidDiagram';
 import { toBase64Url } from '../../stores/files';
 import { withBasePath } from '../../utils/url';
+import { downloadFromDataUrl, downloadFromUrl } from '../../utils/download';
 import 'highlight.js/styles/github.css';
 import 'katex/dist/katex.min.css';
 
@@ -25,23 +26,136 @@ interface MarkdownRendererProps {
   eagerImages?: boolean;
 }
 
-/** Resolve relative image paths to the file download API */
-function resolveImageSrc(src: string, groupJid?: string): string {
-  if (!groupJid || !src) return src;
-  if (/^(https?:\/\/|data:|\/\/)/.test(src) || src.startsWith('/')) return src;
+const WORKSPACE_FILE_OPEN_EVENT = 'happycodex:open-workspace-file';
+
+function cleanMarkdownHref(src: string): string {
+  return src.trim().replace(/^<|>$/g, '');
+}
+
+function isLocalAbsolutePath(src: string): boolean {
+  return (
+    /^\/(Users|Volumes|private|tmp|var|opt|home|workspace)\//.test(src) ||
+    /^[A-Za-z]:[\\/]/.test(src)
+  );
+}
+
+function getFileName(src: string, fallback = 'image.png'): string {
+  const clean = src.split(/[?#]/)[0].replace(/^<|>$/g, '');
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return decodeURIComponent(parts[parts.length - 1] || fallback);
+}
+
+function isWorkspaceFileHref(href?: string): boolean {
+  if (!href) return false;
+  const clean = cleanMarkdownHref(href);
+  if (!clean || clean.startsWith('#')) return false;
+  if (/^(https?:\/\/|data:|mailto:|tel:|javascript:|\/\/)/i.test(clean)) return false;
+  if (isLocalAbsolutePath(clean)) return true;
+  if (clean.startsWith('/')) return clean.startsWith('/workspace/');
+  return true;
+}
+
+function getBaseGroupJid(groupJid: string): string {
+  return groupJid.replace(/#agent:.*$/, '');
+}
+
+function dispatchWorkspaceFileOpen(groupJid: string, href: string) {
+  const clean = cleanMarkdownHref(href);
+  window.dispatchEvent(new CustomEvent(WORKSPACE_FILE_OPEN_EVENT, {
+    detail: {
+      groupJid: getBaseGroupJid(groupJid),
+      path: clean,
+    },
+  }));
+}
+
+interface ImageAsset {
+  previewSrc: string;
+  downloadUrl: string;
+  fileName: string;
+}
+
+/** Resolve relative/local image paths to authenticated file preview APIs. */
+function resolveImageAsset(src: string, groupJid?: string): ImageAsset {
+  const fileName = getFileName(src);
+  if (!groupJid || !src) {
+    return { previewSrc: src, downloadUrl: src, fileName };
+  }
+  if (/^(https?:\/\/|data:|\/\/)/.test(src)) {
+    return { previewSrc: src, downloadUrl: src, fileName };
+  }
   // Strip #agent:xxx suffix — file API uses the base group JID
   const baseJid = groupJid.replace(/#agent:.*$/, '');
+  if (isLocalAbsolutePath(src)) {
+    const encoded = toBase64Url(src);
+    const url = withBasePath(
+      `/api/groups/${encodeURIComponent(baseJid)}/files/local-preview/${encoded}`,
+    );
+    return { previewSrc: url, downloadUrl: url, fileName };
+  }
   const encoded = toBase64Url(src);
-  return withBasePath(`/api/groups/${encodeURIComponent(baseJid)}/files/download/${encoded}`);
+  return {
+    previewSrc: withBasePath(
+      `/api/groups/${encodeURIComponent(baseJid)}/files/preview/${encoded}`,
+    ),
+    downloadUrl: withBasePath(
+      `/api/groups/${encodeURIComponent(baseJid)}/files/download/${encoded}`,
+    ),
+    fileName,
+  };
 }
 
 /** Image lightbox for markdown images */
-function MarkdownImageLightbox({ src, onClose }: { src: string; onClose: () => void }) {
+function MarkdownImageLightbox({
+  src,
+  downloadUrl,
+  fileName,
+  onClose,
+}: {
+  src: string;
+  downloadUrl: string;
+  fileName: string;
+  onClose: () => void;
+}) {
+  const handleDownload = (event: React.MouseEvent) => {
+    event.stopPropagation();
+    const run =
+      downloadUrl.startsWith('data:')
+        ? downloadFromDataUrl(downloadUrl, fileName)
+        : downloadFromUrl(downloadUrl, fileName);
+    run.catch((err) => {
+      console.error('Image download failed:', err);
+    });
+  };
+
   return createPortal(
     <div
       className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center cursor-pointer"
       onClick={onClose}
     >
+      <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={handleDownload}
+          className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-sm flex items-center justify-center text-white transition-colors"
+          aria-label="下载图片"
+          title="下载图片"
+        >
+          <Download className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose();
+          }}
+          className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-sm flex items-center justify-center text-white transition-colors"
+          aria-label="关闭预览"
+          title="关闭预览"
+        >
+          <X className="w-5 h-5" />
+        </button>
+      </div>
       <img
         src={src}
         alt="放大查看"
@@ -54,11 +168,19 @@ function MarkdownImageLightbox({ src, onClose }: { src: string; onClose: () => v
 }
 
 /** Inline image component with lightbox support */
-function MarkdownImage({ src, alt, loading }: { src?: string; alt?: string; loading?: 'lazy' | 'eager' }) {
+function MarkdownImage({
+  asset,
+  alt,
+  loading,
+}: {
+  asset?: ImageAsset;
+  alt?: string;
+  loading?: 'lazy' | 'eager';
+}) {
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState(false);
 
-  if (!src) return null;
+  if (!asset?.previewSrc) return null;
 
   if (error) {
     return (
@@ -74,7 +196,7 @@ function MarkdownImage({ src, alt, loading }: { src?: string; alt?: string; load
   return (
     <>
       <img
-        src={src}
+        src={asset.previewSrc}
         alt={alt || ''}
         loading={loading}
         className="my-3 max-w-full rounded-lg border border-border cursor-pointer hover:shadow-md transition-shadow"
@@ -82,7 +204,14 @@ function MarkdownImage({ src, alt, loading }: { src?: string; alt?: string; load
         onClick={() => setExpanded(true)}
         onError={() => setError(true)}
       />
-      {expanded && <MarkdownImageLightbox src={src} onClose={() => setExpanded(false)} />}
+      {expanded && (
+        <MarkdownImageLightbox
+          src={asset.previewSrc}
+          downloadUrl={asset.downloadUrl}
+          fileName={asset.fileName}
+          onClose={() => setExpanded(false)}
+        />
+      )}
     </>
   );
 }
@@ -226,17 +355,40 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, groupJ
         rehypePlugins={rehypePluginsList as any}
         components={{
           code: (props) => <CodeBlock {...props} variant={variant} />,
-          img: ({ src, alt }) => <MarkdownImage src={src ? resolveImageSrc(src, groupJid) : undefined} alt={alt} loading={eagerImages ? 'eager' : 'lazy'} />,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary hover:text-primary underline break-all"
-            >
-              {children}
-            </a>
+          img: ({ src, alt }) => (
+            <MarkdownImage
+              asset={src ? resolveImageAsset(src, groupJid) : undefined}
+              alt={alt}
+              loading={eagerImages ? 'eager' : 'lazy'}
+            />
           ),
+          a: ({ href, children }) => {
+            if (groupJid && href && isWorkspaceFileHref(href)) {
+              return (
+                <a
+                  href={href}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    dispatchWorkspaceFileOpen(groupJid, href);
+                  }}
+                  className="text-primary hover:text-primary underline break-all cursor-pointer"
+                  data-workspace-file-link="true"
+                >
+                  {children}
+                </a>
+              );
+            }
+            return (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-primary hover:text-primary underline break-all"
+              >
+                {children}
+              </a>
+            );
+          },
           table: ({ children }) => (
             <div
               className="my-4 max-w-full overflow-x-auto overflow-y-hidden overscroll-x-contain [-webkit-overflow-scrolling:touch] [touch-action:pan-x_pan-y]"

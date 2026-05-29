@@ -49,6 +49,13 @@ const EMPTY_AGENTS: import('../../types').AgentInfo[] = [];
 
 type SidebarTab = 'files' | 'env' | 'skills' | 'mcp' | 'members';
 
+const WORKSPACE_FILE_OPEN_EVENT = 'happycodex:open-workspace-file';
+
+interface FileOpenRequest {
+  path: string;
+  nonce: number;
+}
+
 interface ChatViewProps {
   groupJid: string;
   onBack?: () => void;
@@ -61,6 +68,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
   const [mobilePanel, setMobilePanel] = useState<SidebarTab | null>(null);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('files');
   const [panelOpen, setPanelOpen] = useState(false);
+  const [fileOpenRequest, setFileOpenRequest] = useState<FileOpenRequest | null>(null);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
   const [resetAgentId, setResetAgentId] = useState<string | null>(null);
@@ -344,6 +352,28 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
     media.addEventListener('change', syncDesktop);
     return () => media.removeEventListener('change', syncDesktop);
   }, []);
+
+  useEffect(() => {
+    const handleWorkspaceFileOpen = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<FileOpenRequest> & { groupJid?: string }>).detail;
+      const targetGroupJid = typeof detail?.groupJid === 'string'
+        ? detail.groupJid.replace(/#agent:.*$/, '')
+        : '';
+      if (targetGroupJid !== groupJid || typeof detail?.path !== 'string') return;
+
+      setSidebarTab('files');
+      setFileOpenRequest({ path: detail.path, nonce: Date.now() });
+      if (isDesktop) {
+        setPanelOpen(true);
+      } else {
+        setMobileActionsOpen(false);
+        setMobilePanel('files');
+      }
+    };
+
+    window.addEventListener(WORKSPACE_FILE_OPEN_EVENT, handleWorkspaceFileOpen);
+    return () => window.removeEventListener(WORKSPACE_FILE_OPEN_EVENT, handleWorkspaceFileOpen);
+  }, [groupJid, isDesktop]);
 
   useEffect(() => {
     if (!isTopicWorkspace || !isDesktop || activeAgentTab || filteredTopicAgents.length === 0) return;
@@ -744,6 +774,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
                         return ok;
                       }}
                       groupJid={groupJid}
+                      group={group}
                       onResetSession={() => { setResetAgentId(activeAgentTab); setShowResetConfirm(true); }}
                     />
                   </>
@@ -780,6 +811,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
                   return ok;
                 }}
                 groupJid={groupJid}
+                group={group}
                 onResetSession={() => { setResetAgentId(activeAgentTab); setShowResetConfirm(true); }}
               />
             </>
@@ -800,6 +832,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
               <MessageInput
                 onSend={handleSend}
                 groupJid={groupJid}
+                group={group}
                 onResetSession={() => { setResetAgentId(null); setShowResetConfirm(true); }}
                 onToggleTerminal={canUseTerminal ? handleTerminalToggle : undefined}
               />
@@ -845,7 +878,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
           {/* Tab content */}
           <div className="flex-1 overflow-hidden min-h-0">
             {sidebarTab === 'files' ? (
-              <FilePanel groupJid={groupJid} />
+              <FilePanel groupJid={groupJid} openRequest={fileOpenRequest} />
             ) : sidebarTab === 'env' ? (
               <ContainerEnvPanel groupJid={groupJid} />
             ) : sidebarTab === 'skills' ? (
@@ -902,6 +935,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
             <FilePanel
               groupJid={groupJid}
               onClose={() => setMobilePanel(null)}
+              openRequest={fileOpenRequest}
             />
           </div>
         </SheetContent>

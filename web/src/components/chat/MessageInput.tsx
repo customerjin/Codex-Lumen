@@ -16,6 +16,8 @@ import { useFileStore } from '../../stores/files';
 import { useChatStore } from '../../stores/chat';
 import { useDisplayMode } from '../../hooks/useDisplayMode';
 import { useMediaQuery } from '../../hooks/useMediaQuery';
+import type { GroupInfo } from '../../types';
+import { CodexModelSelector } from './CodexModelSelector';
 
 interface PendingFile {
   /** Display name: relative path for folder uploads, file name otherwise */
@@ -43,6 +45,7 @@ interface MessageInputProps {
     attachments?: Array<{ data: string; mimeType: string }>,
   ) => Promise<boolean> | boolean;
   groupJid?: string;
+  group?: GroupInfo;
   disabled?: boolean;
   onResetSession?: () => void;
   onToggleTerminal?: () => void;
@@ -51,6 +54,7 @@ interface MessageInputProps {
 export function MessageInput({
   onSend,
   groupJid,
+  group,
   disabled = false,
   onResetSession,
   onToggleTerminal,
@@ -69,7 +73,8 @@ export function MessageInput({
   const prevGroupJidRef = useRef<string | undefined>(groupJid);
 
   const { uploadFiles, uploading, uploadProgress } = useFileStore();
-  const { drafts, saveDraft, clearDraft } = useChatStore();
+  const { drafts, saveDraft, clearDraft, updateCodexModelConfig } =
+    useChatStore();
   const { mode: displayMode } = useDisplayMode();
   const isCompact = displayMode === 'compact';
   const isMobile = useMediaQuery('(max-width: 1023px)');
@@ -586,6 +591,15 @@ export function MessageInput({
                 >
                   <TerminalSquare className="w-4.5 h-4.5" />
                 </button>
+              )}
+              {groupJid && (
+                <CodexModelSelector
+                  group={group}
+                  disabled={disabled || sending}
+                  onChange={(config) =>
+                    updateCodexModelConfig(groupJid, config)
+                  }
+                />
               )}
             </div>
 

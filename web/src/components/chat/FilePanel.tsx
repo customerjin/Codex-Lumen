@@ -23,6 +23,7 @@ import {
   Music,
   AlertCircle,
   Copy,
+  ExternalLink,
 } from 'lucide-react';
 import { useFileStore, FileEntry, toBase64Url } from '../../stores/files';
 import { useChatStore } from '../../stores/chat';
@@ -51,6 +52,7 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 interface FilePanelProps {
   groupJid: string;
   onClose?: () => void;
+  openRequest?: FileOpenRequest | null;
 }
 
 // ─── File type constants ─────────────────────────────────────────
@@ -76,6 +78,7 @@ const TEXT_EXTENSIONS = new Set([
   'tsx',
   'css',
   'html',
+  'htm',
   'xml',
   'py',
   'go',
@@ -110,6 +113,7 @@ const CODE_EXTENSIONS = new Set([
   'sh',
   'css',
   'html',
+  'htm',
   'xml',
   'yaml',
   'yml',
@@ -182,10 +186,16 @@ type PreviewState =
   | { kind: 'image'; file: FileEntry }
   | { kind: 'edit'; file: FileEntry }
   | { kind: 'markdown'; file: FileEntry }
+  | { kind: 'html'; file: FileEntry }
   | { kind: 'pdf'; file: FileEntry }
   | { kind: 'video'; file: FileEntry }
   | { kind: 'audio'; file: FileEntry }
   | { kind: 'text'; file: FileEntry };
+
+interface FileOpenRequest {
+  path: string;
+  nonce: number;
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────
 
@@ -204,6 +214,89 @@ function buildPreviewUrl(groupJid: string, filePath: string): string {
   return withBasePath(
     `/api/groups/${encodeURIComponent(groupJid)}/files/preview/${toBase64Url(filePath)}`,
   );
+}
+
+function buildHtmlPreviewUrl(groupJid: string, filePath: string): string {
+  return withBasePath(
+    `/api/groups/${encodeURIComponent(groupJid)}/files/html-preview/${toBase64Url(filePath)}`,
+  );
+}
+
+function getGroupFolderFromJid(groupJid: string): string | null {
+  const baseJid = groupJid.replace(/#agent:.*$/, '');
+  const colonIndex = baseJid.indexOf(':');
+  if (colonIndex === -1) return null;
+  return baseJid.slice(colonIndex + 1) || null;
+}
+
+function stripQueryAndHash(path: string): string {
+  const hashIndex = path.indexOf('#');
+  const queryIndex = path.indexOf('?');
+  const cutIndex = [hashIndex, queryIndex]
+    .filter((index) => index >= 0)
+    .sort((a, b) => a - b)[0];
+  return cutIndex === undefined ? path : path.slice(0, cutIndex);
+}
+
+function normalizeOpenRequestPath(rawPath: string, groupJid: string): string | null {
+  let clean = rawPath.trim().replace(/^<|>$/g, '');
+  if (!clean) return null;
+  if (/^(https?:\/\/|data:|mailto:|tel:|javascript:|\/\/)/i.test(clean)) return null;
+
+  if (clean.startsWith('file://')) {
+    try {
+      clean = new URL(clean).pathname;
+    } catch {
+      clean = clean.replace(/^file:\/\//, '');
+    }
+  }
+
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {
+    // Keep the original path if it is not URI-encoded.
+  }
+
+  clean = stripQueryAndHash(clean).replace(/\\/g, '/');
+
+  const folder = getGroupFolderFromJid(groupJid);
+  if (folder) {
+    const workspaceMarkers = [
+      `/data/groups/${folder}/`,
+      `/workspaces/${folder}/`,
+      `/workspace/${folder}/`,
+    ];
+    for (const marker of workspaceMarkers) {
+      const index = clean.indexOf(marker);
+      if (index >= 0) {
+        return clean.slice(index + marker.length).replace(/^\/+/, '') || null;
+      }
+    }
+  }
+
+  if (clean.startsWith('/workspace/')) {
+    const parts = clean.split('/').filter(Boolean);
+    if (parts.length >= 3) return parts.slice(2).join('/');
+  }
+
+  if (clean.startsWith('/')) return null;
+  return clean.replace(/^\.\//, '').replace(/^\/+/, '') || null;
+}
+
+function parentPathOf(filePath: string): string {
+  const slash = filePath.lastIndexOf('/');
+  return slash > 0 ? filePath.slice(0, slash) : '';
+}
+
+function previewStateForFile(item: FileEntry): PreviewState {
+  const ext = getFileExt(item.name);
+  if (IMAGE_EXTENSIONS.has(ext)) return { kind: 'image', file: item };
+  if (ext === 'html' || ext === 'htm') return { kind: 'html', file: item };
+  if (PDF_EXTENSIONS.has(ext)) return { kind: 'pdf', file: item };
+  if (VIDEO_EXTENSIONS.has(ext)) return { kind: 'video', file: item };
+  if (AUDIO_EXTENSIONS.has(ext)) return { kind: 'audio', file: item };
+  if (ext === 'md' && !item.isSystem) return { kind: 'markdown', file: item };
+  return { kind: 'text', file: item };
 }
 
 // ─── Media Overlay (shared shell for image/pdf/video) ──────────
@@ -599,6 +692,68 @@ function MarkdownFileViewer({
   );
 }
 
+// ─── HTML Preview Overlay ───────────────────────────────────────
+
+function HtmlPreview({
+  groupJid,
+  file,
+  onClose,
+}: {
+  groupJid: string;
+  file: FileEntry;
+  onClose: () => void;
+}) {
+  useEscapeKey(onClose);
+  const previewUrl = buildHtmlPreviewUrl(groupJid, file.path);
+
+  const handleOpenInBrowser = () => {
+    window.open(previewUrl, '_blank', 'noopener,noreferrer');
+  };
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 bg-black/50 sm:flex sm:items-center sm:justify-center sm:p-4 lg:p-6"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="bg-surface w-full h-full sm:rounded-xl sm:shadow-xl sm:max-w-6xl sm:h-[92vh] flex flex-col sm:animate-in sm:zoom-in-95 sm:duration-200">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-border flex-shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileIcon name={file.name} />
+            <span className="font-medium text-foreground text-sm truncate">
+              {file.name}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button size="sm" variant="outline" onClick={handleOpenInBrowser}>
+              <ExternalLink className="w-3.5 h-3.5" />
+              去浏览器查看
+            </Button>
+            <button
+              onClick={onClose}
+              className="text-muted-foreground hover:text-foreground transition-colors p-2 rounded-md hover:bg-muted cursor-pointer"
+              aria-label="关闭预览"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+        <iframe
+          src={previewUrl}
+          title={file.name}
+          sandbox="allow-same-origin allow-forms allow-popups allow-downloads"
+          className="flex-1 w-full bg-white"
+        />
+        <div className="px-4 py-2 border-t border-border text-xs text-muted-foreground flex-shrink-0">
+          已禁用脚本执行 · Esc 关闭
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 // ─── PDF Preview Overlay ────────────────────────────────────────
 
 function PdfPreview({
@@ -790,7 +945,7 @@ function GenericTextPreview({
 
 // ─── Main FilePanel ─────────────────────────────────────────────
 
-export function FilePanel({ groupJid, onClose }: FilePanelProps) {
+export function FilePanel({ groupJid, onClose, openRequest }: FilePanelProps) {
   const {
     files,
     currentPath,
@@ -819,6 +974,10 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
   const [preview, setPreview] = useState<PreviewState>(null);
 
   const isStreaming = useChatStore((s) => !!s.streaming[groupJid]);
+  const messageCount = useChatStore((s) => s.messages[groupJid]?.length ?? 0);
+  const agentMessageCount = useChatStore((s) =>
+    Object.values(s.agentMessages).reduce((sum, messages) => sum + messages.length, 0),
+  );
   const canOpenLocalFolder = useAuthStore((s) => s.user?.role === 'admin');
   const prevStreamingRef = useRef(false);
 
@@ -848,6 +1007,16 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
     }
   }, [isStreaming, groupJid, currentDir, loadFiles]);
 
+  // Generated artifacts may arrive with the final assistant message after the
+  // runner has already stopped streaming, so refresh once more on message insert.
+  useEffect(() => {
+    if (!groupJid || (messageCount === 0 && agentMessageCount === 0)) return;
+    const timer = window.setTimeout(() => {
+      loadFiles(groupJid, currentDir);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [groupJid, currentDir, messageCount, agentMessageCount, loadFiles]);
+
   const sortedFiles = useMemo(() => {
     return [...fileList].sort((a, b) => {
       if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
@@ -875,24 +1044,42 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
         return;
       }
 
-      const ext = getFileExt(item.name);
-
-      if (IMAGE_EXTENSIONS.has(ext)) {
-        setPreview({ kind: 'image', file: item });
-      } else if (PDF_EXTENSIONS.has(ext)) {
-        setPreview({ kind: 'pdf', file: item });
-      } else if (VIDEO_EXTENSIONS.has(ext)) {
-        setPreview({ kind: 'video', file: item });
-      } else if (AUDIO_EXTENSIONS.has(ext)) {
-        setPreview({ kind: 'audio', file: item });
-      } else if (ext === 'md' && !item.isSystem) {
-        setPreview({ kind: 'markdown', file: item });
-      } else {
-        setPreview({ kind: 'text', file: item });
-      }
+      setPreview(previewStateForFile(item));
     },
     [groupJid, navigateTo],
   );
+
+  useEffect(() => {
+    if (!openRequest?.path) return;
+    let cancelled = false;
+
+    const openLinkedFile = async () => {
+      const filePath = normalizeOpenRequestPath(openRequest.path, groupJid);
+      if (!filePath) return;
+
+      const parentPath = parentPathOf(filePath);
+      await loadFiles(groupJid, parentPath);
+      if (cancelled) return;
+
+      const latestFiles = useFileStore.getState().files[groupJid] || [];
+      const file = latestFiles.find((item) => item.path === filePath);
+      if (!file || file.type !== 'file') {
+        showToast('未找到文件', filePath);
+        return;
+      }
+
+      setPreview(previewStateForFile(file));
+    };
+
+    openLinkedFile().catch((err) => {
+      console.error('Failed to open linked workspace file:', err);
+      showToast('打开文件失败', err instanceof Error ? err.message : '无法打开工作区文件');
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [groupJid, loadFiles, openRequest?.nonce, openRequest?.path]);
 
   const handleDownload = (item: FileEntry) => {
     const encoded = toBase64Url(item.path);
@@ -1269,6 +1456,9 @@ export function FilePanel({ groupJid, onClose }: FilePanelProps) {
       )}
       {preview?.kind === 'markdown' && (
         <MarkdownFileViewer groupJid={groupJid} file={preview.file} onClose={() => setPreview(null)} />
+      )}
+      {preview?.kind === 'html' && (
+        <HtmlPreview groupJid={groupJid} file={preview.file} onClose={() => setPreview(null)} />
       )}
       {preview?.kind === 'pdf' && (
         <PdfPreview groupJid={groupJid} file={preview.file} onClose={() => setPreview(null)} />

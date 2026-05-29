@@ -86,9 +86,9 @@ export function AuthGuard({
     return <Navigate to="/settings" replace />;
   }
 
-  // Admin onboarding: force provider setup flow before entering full app.
-  if (user?.role === 'admin' && setupStatus?.needsSetup && location.pathname !== '/setup/providers') {
-    return <Navigate to="/setup/providers" replace />;
+  // Admin onboarding: force Codex host status flow before entering full app.
+  if (user?.role === 'admin' && setupStatus?.needsSetup && location.pathname !== '/settings') {
+    return <Navigate to="/settings?tab=codex" replace />;
   }
 
   if (requireAdmin && user?.role !== 'admin') {

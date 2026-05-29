@@ -37,6 +37,8 @@ export type ExecutionMode = 'container' | 'host';
 export type ConversationSource = 'manual' | 'feishu_thread';
 export type ConversationNavMode = 'horizontal' | 'vertical_threads';
 export type ImBindingMode = 'single_context' | 'thread_map';
+export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export type CodexServiceTier = 'fast';
 
 /** 飞书消息的话题/线程元数据，用于 thread_map 路由 */
 export interface FeishuMessageMeta {
@@ -72,6 +74,9 @@ export interface RegisteredGroup {
   binding_mode?: ImBindingMode; // IM 绑定模式（默认 single_context）
   feishu_chat_mode?: string; // 飞书群模式：group/topic/p2p 等
   feishu_group_message_type?: string; // 飞书群消息形式：chat/thread
+  codex_model?: string;
+  codex_reasoning_effort?: CodexReasoningEffort;
+  codex_service_tier?: CodexServiceTier;
 }
 
 export interface GroupMember {

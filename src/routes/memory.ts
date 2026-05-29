@@ -16,6 +16,12 @@ import { getAllRegisteredGroups, getUserById } from '../db.js';
 import { logger } from '../logger.js';
 import { GROUPS_DIR, DATA_DIR } from '../config.js';
 import type { AuthUser } from '../types.js';
+import {
+  appendHappyCodexMemory,
+  listHappyCodexMemory,
+  searchHappyCodexMemory,
+  updateHappyCodexMemory,
+} from '../happycodex-memory.js';
 
 const memoryRoutes = new Hono<{ Variables: Variables }>();
 
@@ -594,6 +600,66 @@ memoryRoutes.put('/global', authMiddleware, async (c) => {
     logger.error({ err }, 'Failed to write user global memory');
     return c.json({ error: message }, 400);
   }
+});
+
+memoryRoutes.get('/items', authMiddleware, (c) => {
+  const scope = c.req.query('scope') || undefined;
+  const limit = Number(c.req.query('limit') || '100');
+  return c.json({
+    items: listHappyCodexMemory({
+      scope,
+      limit: Number.isFinite(limit) ? limit : 100,
+    }),
+  });
+});
+
+memoryRoutes.get('/items/search', authMiddleware, (c) => {
+  const query = c.req.query('q') || '';
+  const scope = c.req.query('scope') || undefined;
+  const limit = Number(c.req.query('limit') || '20');
+  return c.json({
+    items: searchHappyCodexMemory({
+      query,
+      scope,
+      limit: Number.isFinite(limit) ? limit : 20,
+    }),
+  });
+});
+
+memoryRoutes.post('/items', authMiddleware, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body.content !== 'string' || !body.content.trim()) {
+    return c.json({ error: 'content is required' }, 400);
+  }
+  const tags = Array.isArray(body.tags)
+    ? body.tags.filter((tag: unknown): tag is string => typeof tag === 'string')
+    : [];
+  const item = appendHappyCodexMemory({
+    scope: typeof body.scope === 'string' && body.scope ? body.scope : 'global',
+    content: body.content,
+    tags,
+    source: 'web',
+  });
+  return c.json({ item }, 201);
+});
+
+memoryRoutes.put('/items/:id', authMiddleware, async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body.content !== 'string' || !body.content.trim()) {
+    return c.json({ error: 'content is required' }, 400);
+  }
+  const tags = Array.isArray(body.tags)
+    ? body.tags.filter((tag: unknown): tag is string => typeof tag === 'string')
+    : [];
+  const item = updateHappyCodexMemory({
+    id,
+    scope: typeof body.scope === 'string' && body.scope ? body.scope : 'global',
+    content: body.content,
+    tags,
+    source: 'web',
+  });
+  return c.json({ item });
 });
 
 export default memoryRoutes;
